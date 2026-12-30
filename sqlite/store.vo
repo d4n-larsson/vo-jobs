@@ -1,0 +1,160 @@
+# What jobs.queue asks of the database: the SQL of the table jobs (jobs.sql), for SQLite. The clock is the program's.
+import std.sqlite;
+import std.time;
+
+# Adds a job, due at due_ms (0: now).
+export fn insert[D: effects](
+    db: sqlite.Database[uses D],
+    kind: str,
+    payload: str,
+    due_ms: int
+) -> result[void] uses clock, D {
+    var due = due_ms;
+    if due == 0 {
+        set due = now_ms();
+    }
+    let _ = try sqlite.exec(db, sqlite.sql(`
+        insert into jobs (kind, payload, due_ms)
+        values (?, ?, ?)
+    `), [sqlite.Value.text(kind), sqlite.Value.text(payload), sqlite.Value.integer(due)]);
+    return ok();
+}
+
+# Takes up to most due jobs for lease_ms: each is counted as an attempt and due again when the lease ends.
+export fn claim[D: effects](
+    db: sqlite.Database[uses D],
+    most: int,
+    lease_ms: int
+) -> result[list[sqlite.Row]] uses clock, D {
+    let now = now_ms();
+    # Most looks find nothing: they need no write lock.
+    if not try any_due(db, now) {
+        return ok(new list[sqlite.Row]);
+    }
+    return sqlite.query(db, sqlite.sql(`
+        update jobs
+        set attempts = attempts + 1, due_ms = ?
+        where id in (
+            select id
+            from jobs
+            where failed_ms is null and due_ms <= ?
+            order by due_ms, id
+            limit ?
+        )
+        returning id, kind, payload, attempts as attempt, due_ms as lease_end
+    `), [
+        sqlite.Value.integer(now + lease_ms),
+        sqlite.Value.integer(now),
+        sqlite.Value.integer(most)
+    ]);
+}
+
+fn any_due[D: effects](db: sqlite.Database[uses D], now: int) -> result[bool] uses D {
+    let rows = try sqlite.query(db, sqlite.sql(`
+        select exists (select 1 from jobs where failed_ms is null and due_ms <= ?) as due
+    `), [sqlite.Value.integer(now)]);
+    return ok(try sqlite.int_column(rows[0], "due") == 1);
+}
+
+# Removes a job that is done.
+export fn finish[D: effects](db: sqlite.Database[uses D], id: int) -> result[void] uses D {
+    let _ = try sqlite.exec(db, sqlite.sql("delete from jobs where id = ?"), [
+        sqlite.Value.integer(id)
+    ]);
+    return ok();
+}
+
+# Notes why an attempt failed: the job is due again in wait_ms. Nothing changes when another worker has taken it since.
+export fn again[D: effects](
+    db: sqlite.Database[uses D],
+    id: int,
+    lease_end: int,
+    error: str,
+    wait_ms: int
+) -> result[void] uses clock, D {
+    let _ = try sqlite.exec(db, sqlite.sql(`
+        update jobs
+        set due_ms = ?, error = ?
+        where id = ? and due_ms = ? and failed_ms is null
+    `), [
+        sqlite.Value.integer(now_ms() + wait_ms),
+        sqlite.Value.text(error),
+        sqlite.Value.integer(id),
+        sqlite.Value.integer(lease_end)
+    ]);
+    return ok();
+}
+
+# As again, for a job that is given up: it is kept as failed.
+export fn give_up[D: effects](
+    db: sqlite.Database[uses D],
+    id: int,
+    lease_end: int,
+    error: str
+) -> result[void] uses clock, D {
+    let _ = try sqlite.exec(db, sqlite.sql(`
+        update jobs
+        set failed_ms = ?, error = ?
+        where id = ? and due_ms = ? and failed_ms is null
+    `), [
+        sqlite.Value.integer(now_ms()),
+        sqlite.Value.text(error),
+        sqlite.Value.integer(id),
+        sqlite.Value.integer(lease_end)
+    ]);
+    return ok();
+}
+
+# The failed jobs, the latest first, at most most.
+export fn failures[D: effects](db: sqlite.Database[uses D], most: int) -> result[list[sqlite.Row]]
+    uses D {
+    return sqlite.query(db, sqlite.sql(`
+        select id, kind, payload, attempts, error, failed_ms
+        from jobs
+        where failed_ms is not null
+        order by failed_ms desc, id desc
+        limit ?
+    `), [sqlite.Value.integer(most)]);
+}
+
+# Makes a failed job due now, with its attempts counted from the start: how many there were.
+export fn revive[D: effects](db: sqlite.Database[uses D], id: int) -> result[int] uses clock, D {
+    let done = try sqlite.exec(db, sqlite.sql(`
+        update jobs
+        set failed_ms = null, attempts = 0, due_ms = ?
+        where id = ? and failed_ms is not null
+    `), [sqlite.Value.integer(now_ms()), sqlite.Value.integer(id)]);
+    return ok(done.changed);
+}
+
+# Deletes a failed job: how many there were.
+export fn drop[D: effects](db: sqlite.Database[uses D], id: int) -> result[int] uses D {
+    let done = try sqlite.exec(
+        db,
+        sqlite.sql("delete from jobs where id = ? and failed_ms is not null"),
+        [sqlite.Value.integer(id)]
+    );
+    return ok(done.changed);
+}
+
+# How many jobs wait or run (waiting), how many are kept as failed, and for how long the oldest due one has been due.
+export fn counts[D: effects](db: sqlite.Database[uses D]) -> result[sqlite.Row] uses clock, D {
+    let rows = try sqlite.query(db, sqlite.sql(`
+        select count(*) filter (where failed_ms is null) as waiting,
+            count(failed_ms) as failed,
+            max(0, ? - coalesce(min(due_ms) filter (where failed_ms is null), ?)) as late_ms
+        from jobs
+    `), [sqlite.Value.integer(now_ms()), sqlite.Value.integer(now_ms())]);
+    return ok(rows[0]);
+}
+
+# Waits until a job may be due, at most ms. Nothing tells a SQLite connection of a new row, so it waits all of it.
+export fn pause[D: effects](db: sqlite.Database[uses D], ms: int) -> result[void] uses clock, D {
+    time.sleep(ms);
+    return ok();
+}
+
+# Whether the connection still works.
+export fn alive[D: effects](db: sqlite.Database[uses D]) -> bool uses D {
+    return true;
+}

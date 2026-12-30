@@ -1,0 +1,169 @@
+# The program tests/jobs.py runs and kills, on SQLite; jobs.py makes the PostgreSQL form of it (and of open.vo).
+# Each attempt is noted in starts before the work and in runs after it.
+import db;
+import jobs.queue;
+import std.http;
+import std.json;
+import std.metrics;
+import std.sqlite;
+import std.text;
+import std.time;
+
+effects Storage = file.read, file.write;
+
+fn note(d: sqlite.Database[uses Storage], job: queue.Job) -> result[void] uses clock, Storage {
+    let _ = try sqlite.exec(
+        d,
+        sqlite.sql("insert into runs (payload, attempt, at_ms) values (?, ?, ?)"),
+        values_of(job)
+    );
+    return ok();
+}
+
+fn values_of(job: queue.Job) -> list[sqlite.Value] uses clock {
+    return [
+        sqlite.Value.text(job.payload),
+        sqlite.Value.integer(job.attempt),
+        sqlite.Value.integer(now_ms())
+    ];
+}
+
+fn perform(d: sqlite.Database[uses Storage], job: queue.Job) -> result[void] uses clock, Storage {
+    if job.kind == "empty" {
+        return ok();
+    }
+    let _ = try sqlite.exec(
+        d,
+        sqlite.sql("insert into starts (payload, attempt, at_ms) values (?, ?, ?)"),
+        values_of(job)
+    );
+    match job.kind {
+        case "work" {
+        }
+        case "twice" {
+            if job.attempt <= 2 {
+                return err("failed " + str(job.attempt));
+            }
+        }
+        case "odd" {
+            return err("a\u{0}b" + text.pad_left("", 5000, "x"));
+        }
+        case "nul" {
+            return err("a\u{0}b");
+        }
+        case "slow" {
+            time.sleep(300);
+        }
+        case "very slow" {
+            time.sleep(60000);
+        }
+        case "crash" {
+            let none = new list[int];
+            time.sleep(none[job.attempt]);
+        }
+        else {
+            return err("no such kind: " + job.kind);
+        }
+    }
+    return note(d, job);
+}
+
+fn options(json_text: str) -> result[queue.Options] {
+    return json.from_json(try json.parse_json(json_text));
+}
+
+fn add_many(kind: str, name: str, count: int, due_ms: int) -> result[void] uses clock, db.Opening {
+    let d = try db.open();
+    for i in 0..count {
+        try queue.add(d, kind, name + str(i), due_ms);
+    }
+    return ok();
+}
+
+fn failing() -> result[void] uses clock, db.Opening {
+    let d = try db.open();
+    let undone = sqlite.atomically(d, fn() {
+        try queue.add(d, "work", "never", 0);
+        return err("undone");
+    });
+    if undone != err("undone") {
+        return err("the transaction was not undone");
+    }
+    return sqlite.atomically(d, fn() => queue.add(d, "work", "saved", 0));
+}
+
+# The rows of a query, each as a line of its values.
+fn show(query: str) -> result[void] uses console, db.Opening {
+    let rows = try sqlite.query(try db.open(), try sqlite.parse_sql(query), new list[sqlite.Value]);
+    for row in rows {
+        print(join(map(row.values, value_text), "|"));
+    }
+    return ok();
+}
+
+fn value_text(v: sqlite.Value) -> str {
+    match v {
+        case integer(n) {
+            return str(n);
+        }
+        case real(x) {
+            return str(x);
+        }
+        case text(s) {
+            return s;
+        }
+        case blob(b) {
+            return str(len(b)) + " bytes";
+        }
+        case null {
+            return "null";
+        }
+    }
+}
+
+fn main() -> result[void] uses console, clock, serve, log, db.Opening {
+    let a = args();
+    match a[0] {
+        case "setup" {
+            return db.setup();
+        }
+        case "add" {
+            return add_many(a[1], a[2], try parse_int(a[3]), try parse_int(a[4]));
+        }
+        case "transactions" {
+            return failing();
+        }
+        case "show" {
+            return show(a[1]);
+        }
+        case "failed" {
+            for f in try queue.failed(try db.open(), 100) {
+                print(json.encode(f));
+            }
+        }
+        case "retry" {
+            print(str(try queue.retry_failed(try db.open(), try parse_int(a[1]))));
+        }
+        case "drop" {
+            print(str(try queue.drop_failed(try db.open(), try parse_int(a[1]))));
+        }
+        case "steps" {
+            let q = try queue.start(db.open, try options(a[1]), perform);
+            while not http.stopping() {
+                time.sleep(20);
+                try queue.step(q);
+            }
+            try queue.stop(q);
+            print("ended");
+        }
+        case "work" {
+            try queue.run(db.open, try options(a[1]), perform);
+            print("ended");
+            print(metrics.metrics_text(queue.queue_metrics()));
+        }
+        else {
+            return err("no such command");
+        }
+    }
+    return ok();
+}

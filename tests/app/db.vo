@@ -1,0 +1,17 @@
+# The test program's database, SQLite: the file jobs.db in the working directory.
+import std.migrations;
+import std.sqlite;
+
+export effects Opening = file.read, file.write;
+
+export fn open() -> result[sqlite.Database[uses file.read, file.write]] uses Opening {
+    let db = try sqlite.open("jobs.db");
+    let none = new list[sqlite.Value];
+    let _ = try sqlite.query(db, sqlite.sql("pragma journal_mode = wal"), none);
+    return ok(db);
+}
+
+export fn setup() -> result[void] uses Opening {
+    let _ = try sqlite.migrate(try open(), migrations.named("app"));
+    return ok();
+}

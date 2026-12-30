@@ -1,0 +1,23 @@
+# The test program's database, PostgreSQL: the container tests/jobs.py makes.
+import postgres.client;
+import std.migrations;
+
+export effects Opening = net("127.0.0.1:54331"), entropy;
+
+export fn open() -> result[client.Database[uses net]] uses Opening {
+    return client.connect(new client.Options {
+        host: "127.0.0.1",
+        port: 54331,
+        database: "vo",
+        user: "vo",
+        password: "secret",
+        plain_text: true,
+        connect_ms: 5000,
+        statement_ms: 10000
+    });
+}
+
+export fn setup() -> result[void] uses Opening {
+    let _ = try client.migrate(try open(), migrations.named("app"));
+    return ok();
+}
